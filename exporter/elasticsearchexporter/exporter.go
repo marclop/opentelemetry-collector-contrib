@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/Masterminds/semver/v3"
@@ -130,6 +131,7 @@ func (e *elasticsearchExporter) pushLogsData(ctx context.Context, ld plog.Logs) 
 	defer mappingModeSessions.End()
 
 	var errs []error
+	var recordTag int
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
 		for _, ill := range rl.ScopeLogs().All() {
@@ -151,7 +153,9 @@ func (e *elasticsearchExporter) pushLogsData(ctx context.Context, ld plog.Logs) 
 			}
 
 			for _, lr := range ill.LogRecords().All() {
-				if err := e.pushLogRecord(ctx, router, encoder, ec, lr, session); err != nil {
+				tag := recordTag
+				recordTag++
+				if err := e.pushLogRecord(ctx, router, encoder, ec, lr, session, tag); err != nil {
 					if cerr := ctx.Err(); cerr != nil {
 						return cerr
 					}
@@ -167,13 +171,13 @@ func (e *elasticsearchExporter) pushLogsData(ctx context.Context, ld plog.Logs) 
 		}
 	}
 
-	if err := mappingModeSessions.Flush(ctx); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		errs = append(errs, err)
+	failures := mappingModeSessions.Flush(ctx)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
-	return joinExportErrors(errs...)
+	return failures.buildError(errs, func(err error, tags []int) error {
+		return consumererror.NewLogs(err, subsetLogs(ld, tags))
+	})
 }
 
 func (e *elasticsearchExporter) pushLogRecord(
@@ -183,6 +187,7 @@ func (e *elasticsearchExporter) pushLogRecord(
 	ec encodingContext,
 	record plog.LogRecord,
 	bulkIndexerSession bulkIndexerSession,
+	tag int,
 ) error {
 	ctrl := extractControlAttrs(record.Attributes(), e.config.LogsDynamicID.Enabled, e.config.LogsDynamicPipeline.Enabled)
 	if ctrl.noindex {
@@ -201,8 +206,9 @@ func (e *elasticsearchExporter) pushLogRecord(
 		return fmt.Errorf("failed to encode log event: %w", err)
 	}
 
-	// not recycling after Add returns an error as we don't know if it's already recycled
-	return bulkIndexerSession.Add(ctx, index.Index, docID, pipeline, buf, nil, docappender.ActionCreate)
+	// Add and auto-flush failures are recorded on the session's bulkFailures.
+	_ = bulkIndexerSession.Add(ctx, index.Index, docID, pipeline, buf, nil, docappender.ActionCreate, tag)
+	return ctx.Err()
 }
 
 type dataPointsGroup struct {
@@ -211,10 +217,13 @@ type dataPointsGroup struct {
 	scope             pcommon.InstrumentationScope
 	scopeSchemaURL    string
 	dataPoints        []datapoints.DataPoint
+	dpOrdinals        []int
+	ordinalBuf        [1]int
 }
 
-func (p *dataPointsGroup) addDataPoint(dp datapoints.DataPoint) {
+func (p *dataPointsGroup) addDataPoint(dp datapoints.DataPoint, ordinal int) {
 	p.dataPoints = append(p.dataPoints, dp)
+	p.dpOrdinals = append(p.dpOrdinals, ordinal)
 }
 
 func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pmetric.Metrics) error {
@@ -235,6 +244,8 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 
 	var validationErrs []error // log instead of returning these so that upstream does not retry
 	var errs []error
+	var dpOrdinal int
+	var totalGroups int
 	for _, resourceMetrics := range metrics.ResourceMetrics().All() {
 		resource := resourceMetrics.Resource()
 		var hasher metricgroup.DataPointHasher
@@ -254,7 +265,7 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 
 			hasher.UpdateScope(scope)
 			for _, metric := range scopeMetrics.Metrics().All() {
-				upsertDataPoint := func(dp datapoints.DataPoint) error {
+				upsertDataPoint := func(dp datapoints.DataPoint, ordinal int) error {
 					if dp.HasMappingHint(elasticsearch.HintNoIndex) {
 						return nil
 					}
@@ -275,15 +286,19 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 					hashKey := hasher.HashKey()
 
 					if dpGroup, ok := groupedDataPoints[hashKey]; !ok {
-						groupedDataPoints[hashKey] = &dataPointsGroup{
+						dpGroup = &dataPointsGroup{
 							resource:          resource,
 							resourceSchemaURL: resourceMetrics.SchemaUrl(),
 							scope:             scope,
 							scopeSchemaURL:    scopeMetrics.SchemaUrl(),
 							dataPoints:        []datapoints.DataPoint{dp},
 						}
+						dpGroup.ordinalBuf[0] = ordinal
+						dpGroup.dpOrdinals = dpGroup.ordinalBuf[:1]
+						groupedDataPoints[hashKey] = dpGroup
+						totalGroups++
 					} else {
-						dpGroup.addDataPoint(dp)
+						dpGroup.addDataPoint(dp, ordinal)
 					}
 					return nil
 				}
@@ -298,28 +313,33 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 				}
 
 				switch metric.Type() {
+				case pmetric.MetricTypeEmpty:
 				case pmetric.MetricTypeSum:
 					for _, dp := range metric.Sum().DataPoints().All() {
+						ordinal := dpOrdinal
+						dpOrdinal++
 						ndp := datapoints.NewNumber(metric, dp)
 						if err := validateNumberDP(ndp); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
 
-						if err := upsertDataPoint(ndp); err != nil {
+						if err := upsertDataPoint(ndp, ordinal); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
 					}
 				case pmetric.MetricTypeGauge:
 					for _, dp := range metric.Gauge().DataPoints().All() {
+						ordinal := dpOrdinal
+						dpOrdinal++
 						ndp := datapoints.NewNumber(metric, dp)
 						if err := validateNumberDP(ndp); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
 
-						if err := upsertDataPoint(ndp); err != nil {
+						if err := upsertDataPoint(ndp, ordinal); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
@@ -327,6 +347,7 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 				case pmetric.MetricTypeExponentialHistogram:
 					if metric.ExponentialHistogram().AggregationTemporality() == pmetric.AggregationTemporalityCumulative {
 						if !e.cumulativeHistogramSupported {
+							dpOrdinal += metric.ExponentialHistogram().DataPoints().Len()
 							validationErrs = append(validationErrs,
 								fmt.Errorf("dropping cumulative temporality exponential histogram %q: requires Elasticsearch >= 9.5.0", metric.Name()))
 							continue
@@ -337,12 +358,14 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 						hm = datapoints.HistogramMappingTDigest
 					}
 					for _, dp := range metric.ExponentialHistogram().DataPoints().All() {
+						ordinal := dpOrdinal
+						dpOrdinal++
 						expDp := datapoints.NewExponentialHistogram(metric, dp, hm)
 						if err := expDp.Validate(); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
-						if err := upsertDataPoint(expDp); err != nil {
+						if err := upsertDataPoint(expDp, ordinal); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
@@ -350,6 +373,7 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 				case pmetric.MetricTypeHistogram:
 					if metric.Histogram().AggregationTemporality() == pmetric.AggregationTemporalityCumulative {
 						if !e.cumulativeHistogramSupported {
+							dpOrdinal += metric.Histogram().DataPoints().Len()
 							validationErrs = append(validationErrs,
 								fmt.Errorf("dropping cumulative temporality histogram %q: requires Elasticsearch >= 9.5.0", metric.Name()))
 							continue
@@ -360,19 +384,23 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 						hm = datapoints.HistogramMappingTDigest
 					}
 					for _, dp := range metric.Histogram().DataPoints().All() {
+						ordinal := dpOrdinal
+						dpOrdinal++
 						hdp := datapoints.NewHistogram(metric, dp, hm)
 						if err := hdp.Validate(); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
-						if err := upsertDataPoint(hdp); err != nil {
+						if err := upsertDataPoint(hdp, ordinal); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
 					}
 				case pmetric.MetricTypeSummary:
 					for _, dp := range metric.Summary().DataPoints().All() {
-						if err := upsertDataPoint(datapoints.NewSummary(metric, dp)); err != nil {
+						ordinal := dpOrdinal
+						dpOrdinal++
+						if err := upsertDataPoint(datapoints.NewSummary(metric, dp), ordinal); err != nil {
 							validationErrs = append(validationErrs, err)
 							continue
 						}
@@ -383,8 +411,14 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 	}
 
 	var exemplarsDroppedGateOff bool
+	groupOrdinals := make([][]int, totalGroups)
+	var tag int
 	for key, groupedDataPoints := range groupedDataPointsByIndex {
 		for _, dpGroup := range groupedDataPoints {
+			groupTag := tag
+			tag++
+			groupOrdinals[groupTag] = dpGroup.dpOrdinals
+
 			buf := e.bufferPool.NewPooledBuffer()
 			encoder := e.documentEncoders[int(key.mappingMode)]
 			session := sessions.StartSession(ctx, key.mappingMode)
@@ -406,12 +440,9 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 				errs = append(errs, err)
 				continue
 			}
-			if err := session.Add(ctx, key.index.Index, "", "", buf, dynamicTemplates, docappender.ActionCreate); err != nil {
-				// not recycling after Add returns an error as we don't know if it's already recycled
-				if cerr := ctx.Err(); cerr != nil {
-					return cerr
-				}
-				errs = append(errs, err)
+			_ = session.Add(ctx, key.index.Index, "", "", buf, dynamicTemplates, docappender.ActionCreate, groupTag)
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 
 			exemplarsIndex := elasticsearch.NewDataStreamIndex("exemplars", key.index.Dataset, key.index.Namespace)
@@ -448,11 +479,9 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 						validationErrs = append(validationErrs, err)
 						continue
 					}
-					if err := session.Add(ctx, exemplarsIndex.Index, "", "", ebuf, nil, docappender.ActionCreate); err != nil {
-						if cerr := ctx.Err(); cerr != nil {
-							return cerr
-						}
-						errs = append(errs, err)
+					_ = session.Add(ctx, exemplarsIndex.Index, "", "", ebuf, nil, docappender.ActionCreate, groupTag)
+					if cerr := ctx.Err(); cerr != nil {
+						return cerr
 					}
 				}
 			}
@@ -470,14 +499,13 @@ func (e *elasticsearchExporter) pushMetricsData(ctx context.Context, metrics pme
 		)
 	}
 
-	if err := sessions.Flush(ctx); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		errs = append(errs, err)
+	failures := sessions.Flush(ctx)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
-
-	return joinExportErrors(errs...)
+	return failures.buildError(errs, func(err error, tags []int) error {
+		return consumererror.NewMetrics(err, subsetMetrics(metrics, groupOrdinals, tags))
+	})
 }
 
 func (e *elasticsearchExporter) pushTraceData(
@@ -494,6 +522,7 @@ func (e *elasticsearchExporter) pushTraceData(
 	defer sessions.End()
 
 	var errs []error
+	var spanTag int
 	for _, il := range td.ResourceSpans().All() {
 		resource := il.Resource()
 		for _, scopeSpan := range il.ScopeSpans().All() {
@@ -516,14 +545,19 @@ func (e *elasticsearchExporter) pushTraceData(
 			}
 
 			for _, span := range scopeSpan.Spans().All() {
-				if err := e.pushTraceRecord(ctx, router, encoder, ec, span, session); err != nil {
+				tag := spanTag
+				spanTag++
+				if err := e.pushTraceRecord(ctx, router, encoder, ec, span, session, tag); err != nil {
 					if cerr := ctx.Err(); cerr != nil {
 						return cerr
 					}
 					errs = append(errs, err)
 				}
 				for _, spanEvent := range span.Events().All() {
-					if err := e.pushSpanEvent(ctx, spanEventRouter, encoder, ec, span, spanEvent, session); err != nil {
+					if err := e.pushSpanEvent(ctx, spanEventRouter, encoder, ec, span, spanEvent, session, tag); err != nil {
+						if cerr := ctx.Err(); cerr != nil {
+							return cerr
+						}
 						errs = append(errs, err)
 					}
 				}
@@ -531,13 +565,13 @@ func (e *elasticsearchExporter) pushTraceData(
 		}
 	}
 
-	if err := sessions.Flush(ctx); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		errs = append(errs, err)
+	failures := sessions.Flush(ctx)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
-	return joinExportErrors(errs...)
+	return failures.buildError(errs, func(err error, tags []int) error {
+		return consumererror.NewTraces(err, subsetTraces(td, tags))
+	})
 }
 
 func (e *elasticsearchExporter) pushTraceRecord(
@@ -547,6 +581,7 @@ func (e *elasticsearchExporter) pushTraceRecord(
 	ec encodingContext,
 	span ptrace.Span,
 	bulkIndexerSession bulkIndexerSession,
+	tag int,
 ) error {
 	ctrl := extractControlAttrs(span.Attributes(), e.config.TracesDynamicID.Enabled, false)
 	if ctrl.noindex {
@@ -563,8 +598,9 @@ func (e *elasticsearchExporter) pushTraceRecord(
 		buf.Recycle()
 		return fmt.Errorf("failed to encode trace record: %w", err)
 	}
-	// not recycling after Add returns an error as we don't know if it's already recycled
-	return bulkIndexerSession.Add(ctx, index.Index, docID, "", buf, nil, docappender.ActionCreate)
+	// Add and auto-flush failures are recorded on the session's bulkFailures.
+	_ = bulkIndexerSession.Add(ctx, index.Index, docID, "", buf, nil, docappender.ActionCreate, tag)
+	return ctx.Err()
 }
 
 func (e *elasticsearchExporter) pushSpanEvent(
@@ -575,6 +611,7 @@ func (e *elasticsearchExporter) pushSpanEvent(
 	span ptrace.Span,
 	spanEvent ptrace.SpanEvent,
 	bulkIndexerSession bulkIndexerSession,
+	tag int,
 ) error {
 	ctrl := extractControlAttrs(spanEvent.Attributes(), e.config.TracesDynamicID.Enabled, false)
 	if ctrl.noindex {
@@ -592,8 +629,9 @@ func (e *elasticsearchExporter) pushSpanEvent(
 		buf.Recycle()
 		return err
 	}
-	// not recycling after Add returns an error as we don't know if it's already recycled
-	return bulkIndexerSession.Add(ctx, index.Index, docID, "", buf, nil, docappender.ActionCreate)
+	// Add and auto-flush failures are recorded on the session's bulkFailures.
+	_ = bulkIndexerSession.Add(ctx, index.Index, docID, "", buf, nil, docappender.ActionCreate, tag)
+	return ctx.Err()
 }
 
 // controlAttrs holds the values of control-channel attributes the orchestrator
@@ -714,19 +752,13 @@ func (e *elasticsearchExporter) pushProfilesData(ctx context.Context, pd pprofil
 		}
 	}
 
-	if err := sessions.Flush(ctx); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		errs = append(errs, err)
+	failures := sessions.Flush(ctx)
+	failures.merge(scopeMappingModeSessions.Flush(ctx))
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
-	if err := scopeMappingModeSessions.Flush(ctx); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		errs = append(errs, err)
-	}
-	return joinExportErrors(errs...)
+	failures.fallbackFull = true
+	return failures.buildError(errs, nil)
 }
 
 func (*elasticsearchExporter) pushProfileRecord(
@@ -740,25 +772,25 @@ func (*elasticsearchExporter) pushProfileRecord(
 	return encoder.encodeProfile(ec, dic, profile, func(buf *bytes.Buffer, docID, index string) error {
 		switch index {
 		case otelserializer.StackTraceIndex, ecsserializer.StackTraceIndex:
-			return stackTracesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate)
+			return stackTracesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate, 0)
 		case otelserializer.StackFrameIndex, ecsserializer.StackFrameIndex:
-			return stackFramesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate)
+			return stackFramesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate, 0)
 		case otelserializer.AllEventsIndex, ecsserializer.AllEventsIndex:
-			return eventsSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate)
+			return eventsSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate, 0)
 		case otelserializer.ExecutablesIndex:
-			return executablesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate)
+			return executablesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate, 0)
 		case ecsserializer.ExecutablesIndex:
-			return executablesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionUpdate)
+			return executablesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionUpdate, 0)
 		case ecsserializer.ExecutablesSymQueueIndex,
 			ecsserializer.LeafFramesSymQueueIndex,
 			ecsserializer.HostsMetadataIndex,
 			otelserializer.HostsMetadataIndex:
 			// These regular indices have a low write-frequency and can share the executablesSession.
-			return executablesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate)
+			return executablesSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate, 0)
 		default:
 			// Covers the downsampled events indices (profiling-events-5powNN,
 			// profiling-events-5powNN.otel-default).
-			return defaultSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate)
+			return defaultSession.Add(ctx, index, docID, "", buf, nil, docappender.ActionCreate, 0)
 		}
 	})
 }
@@ -790,23 +822,378 @@ func (s *mappingModeSessions) StartSession(ctx context.Context, mappingMode Mapp
 // This provides Flush and End methods that flush/end all sessions in the list.
 type sessionList []bulkIndexerSession
 
-// Flush concurrently flushes all sessions.
-func (sessions *sessionList) Flush(ctx context.Context) error {
-	var wg sync.WaitGroup
-	errs := make([]error, len(*sessions))
-	for i, session := range *sessions {
-		wg.Go(func() {
-			errs[i] = session.Flush(ctx)
-		})
+// Flush concurrently flushes all sessions and merges their failures.
+func (sessions *sessionList) Flush(ctx context.Context) bulkFailures {
+	switch len(*sessions) {
+	case 0:
+		return bulkFailures{}
+	case 1:
+		return (*sessions)[0].Flush(ctx)
+	default:
+		var wg sync.WaitGroup
+		results := make([]bulkFailures, len(*sessions))
+		for i, session := range *sessions {
+			wg.Go(func() {
+				results[i] = session.Flush(ctx)
+			})
+		}
+		wg.Wait()
+		var merged bulkFailures
+		for _, r := range results {
+			merged.merge(r)
+		}
+		return merged
 	}
-	wg.Wait()
-	return joinExportErrors(errs...)
 }
 
-// joinExportErrors returns only retryable errors if there are any.
-// A permanent error anywhere in the result would make the whole export look permanent.
-func joinExportErrors(errs ...error) error {
-	return normalizeExportResult(errors.Join(errs...))
+func subsetLogs(src plog.Logs, tags []int) plog.Logs {
+	dst := plog.NewLogs()
+	if len(tags) == 0 {
+		return dst
+	}
+	if !slices.IsSorted(tags) {
+		tags = uniqueTags(tags)
+	}
+	var recordTag int
+	var tagIdx int
+	for _, rl := range src.ResourceLogs().All() {
+		var dstRL plog.ResourceLogs
+		var hasRL bool
+		for _, ill := range rl.ScopeLogs().All() {
+			var dstSL plog.ScopeLogs
+			var hasSL bool
+			for _, lr := range ill.LogRecords().All() {
+				for tagIdx < len(tags) && tags[tagIdx] < recordTag {
+					tagIdx++
+				}
+				if tagIdx < len(tags) && tags[tagIdx] == recordTag {
+					if !hasRL {
+						dstRL = dst.ResourceLogs().AppendEmpty()
+						rl.Resource().CopyTo(dstRL.Resource())
+						dstRL.SetSchemaUrl(rl.SchemaUrl())
+						hasRL = true
+					}
+					if !hasSL {
+						dstSL = dstRL.ScopeLogs().AppendEmpty()
+						ill.Scope().CopyTo(dstSL.Scope())
+						dstSL.SetSchemaUrl(ill.SchemaUrl())
+						hasSL = true
+					}
+					lr.CopyTo(dstSL.LogRecords().AppendEmpty())
+				}
+				recordTag++
+			}
+		}
+	}
+	return dst
+}
+
+func subsetTraces(src ptrace.Traces, tags []int) ptrace.Traces {
+	dst := ptrace.NewTraces()
+	if len(tags) == 0 {
+		return dst
+	}
+	if !slices.IsSorted(tags) {
+		tags = uniqueTags(tags)
+	}
+	var spanTag int
+	var tagIdx int
+	for _, rs := range src.ResourceSpans().All() {
+		var dstRS ptrace.ResourceSpans
+		var hasRS bool
+		for _, ss := range rs.ScopeSpans().All() {
+			var dstSS ptrace.ScopeSpans
+			var hasSS bool
+			for _, span := range ss.Spans().All() {
+				for tagIdx < len(tags) && tags[tagIdx] < spanTag {
+					tagIdx++
+				}
+				if tagIdx < len(tags) && tags[tagIdx] == spanTag {
+					if !hasRS {
+						dstRS = dst.ResourceSpans().AppendEmpty()
+						rs.Resource().CopyTo(dstRS.Resource())
+						dstRS.SetSchemaUrl(rs.SchemaUrl())
+						hasRS = true
+					}
+					if !hasSS {
+						dstSS = dstRS.ScopeSpans().AppendEmpty()
+						ss.Scope().CopyTo(dstSS.Scope())
+						dstSS.SetSchemaUrl(ss.SchemaUrl())
+						hasSS = true
+					}
+					span.CopyTo(dstSS.Spans().AppendEmpty())
+				}
+				spanTag++
+			}
+		}
+	}
+	return dst
+}
+
+func subsetMetrics(src pmetric.Metrics, groupOrdinals [][]int, tags []int) pmetric.Metrics {
+	dst := pmetric.NewMetrics()
+	if len(tags) == 0 {
+		return dst
+	}
+	var ordinals []int
+	for _, tag := range tags {
+		if tag >= 0 && tag < len(groupOrdinals) {
+			ordinals = append(ordinals, groupOrdinals[tag]...)
+		}
+	}
+	if len(ordinals) == 0 {
+		return dst
+	}
+	ordinals = uniqueTags(ordinals)
+
+	var dpOrdinal int
+	var ordIdx int
+	wantNext := func() bool {
+		ordinal := dpOrdinal
+		dpOrdinal++
+		for ordIdx < len(ordinals) && ordinals[ordIdx] < ordinal {
+			ordIdx++
+		}
+		return ordIdx < len(ordinals) && ordinals[ordIdx] == ordinal
+	}
+
+	for _, rm := range src.ResourceMetrics().All() {
+		var dstRM pmetric.ResourceMetrics
+		var hasRM bool
+		for _, sm := range rm.ScopeMetrics().All() {
+			var dstSM pmetric.ScopeMetrics
+			var hasSM bool
+			for _, m := range sm.Metrics().All() {
+				appendMetric := func() pmetric.Metric {
+					if !hasRM {
+						dstRM = dst.ResourceMetrics().AppendEmpty()
+						rm.Resource().CopyTo(dstRM.Resource())
+						dstRM.SetSchemaUrl(rm.SchemaUrl())
+						hasRM = true
+					}
+					if !hasSM {
+						dstSM = dstRM.ScopeMetrics().AppendEmpty()
+						sm.Scope().CopyTo(dstSM.Scope())
+						dstSM.SetSchemaUrl(sm.SchemaUrl())
+						hasSM = true
+					}
+					dstM := dstSM.Metrics().AppendEmpty()
+					dstM.SetName(m.Name())
+					dstM.SetDescription(m.Description())
+					dstM.SetUnit(m.Unit())
+					m.Metadata().CopyTo(dstM.Metadata())
+					return dstM
+				}
+
+				switch m.Type() {
+				case pmetric.MetricTypeEmpty:
+				case pmetric.MetricTypeSum:
+					var dstSum pmetric.Sum
+					var hasM bool
+					for _, dp := range m.Sum().DataPoints().All() {
+						if wantNext() {
+							if !hasM {
+								dstSum = appendMetric().SetEmptySum()
+								dstSum.SetAggregationTemporality(m.Sum().AggregationTemporality())
+								dstSum.SetIsMonotonic(m.Sum().IsMonotonic())
+								hasM = true
+							}
+							dp.CopyTo(dstSum.DataPoints().AppendEmpty())
+						}
+					}
+				case pmetric.MetricTypeGauge:
+					var dstGauge pmetric.Gauge
+					var hasM bool
+					for _, dp := range m.Gauge().DataPoints().All() {
+						if wantNext() {
+							if !hasM {
+								dstGauge = appendMetric().SetEmptyGauge()
+								hasM = true
+							}
+							dp.CopyTo(dstGauge.DataPoints().AppendEmpty())
+						}
+					}
+				case pmetric.MetricTypeExponentialHistogram:
+					var dstEH pmetric.ExponentialHistogram
+					var hasM bool
+					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
+						if wantNext() {
+							if !hasM {
+								dstEH = appendMetric().SetEmptyExponentialHistogram()
+								dstEH.SetAggregationTemporality(m.ExponentialHistogram().AggregationTemporality())
+								hasM = true
+							}
+							dp.CopyTo(dstEH.DataPoints().AppendEmpty())
+						}
+					}
+				case pmetric.MetricTypeHistogram:
+					var dstH pmetric.Histogram
+					var hasM bool
+					for _, dp := range m.Histogram().DataPoints().All() {
+						if wantNext() {
+							if !hasM {
+								dstH = appendMetric().SetEmptyHistogram()
+								dstH.SetAggregationTemporality(m.Histogram().AggregationTemporality())
+								hasM = true
+							}
+							dp.CopyTo(dstH.DataPoints().AppendEmpty())
+						}
+					}
+				case pmetric.MetricTypeSummary:
+					var dstS pmetric.Summary
+					var hasM bool
+					for _, dp := range m.Summary().DataPoints().All() {
+						if wantNext() {
+							if !hasM {
+								dstS = appendMetric().SetEmptySummary()
+								hasM = true
+							}
+							dp.CopyTo(dstS.DataPoints().AppendEmpty())
+						}
+					}
+				}
+			}
+		}
+	}
+	return dst
+}
+
+type partialError[D any] interface {
+	error
+	Data() D
+	Unwrap() error
+}
+
+func normalizeLogsExportResult(err error) error {
+	return normalizeTypedExportResult[consumererror.Logs](
+		err,
+		plog.NewLogs,
+		func(dst, src plog.Logs) {
+			for _, rl := range src.ResourceLogs().All() {
+				rl.CopyTo(dst.ResourceLogs().AppendEmpty())
+			}
+		},
+		consumererror.NewLogs,
+	)
+}
+
+func normalizeTracesExportResult(err error) error {
+	return normalizeTypedExportResult[consumererror.Traces](
+		err,
+		ptrace.NewTraces,
+		func(dst, src ptrace.Traces) {
+			for _, rs := range src.ResourceSpans().All() {
+				rs.CopyTo(dst.ResourceSpans().AppendEmpty())
+			}
+		},
+		consumererror.NewTraces,
+	)
+}
+
+func normalizeMetricsExportResult(err error) error {
+	return normalizeTypedExportResult[consumererror.Metrics](
+		err,
+		pmetric.NewMetrics,
+		func(dst, src pmetric.Metrics) {
+			for _, rm := range src.ResourceMetrics().All() {
+				rm.CopyTo(dst.ResourceMetrics().AppendEmpty())
+			}
+		},
+		consumererror.NewMetrics,
+	)
+}
+
+func normalizeTypedExportResult[T partialError[D], D any](
+	err error,
+	newData func() D,
+	appendData func(dst, src D),
+	wrap func(error, D) error,
+) error {
+	err = normalizeExportResult(err)
+	if err == nil {
+		return nil
+	}
+	permanent := consumererror.IsPermanent(err)
+	leaves := collectExportLeaves[T](err)
+	if len(leaves) == 0 {
+		return err
+	}
+	var partialCount int
+	for _, leaf := range leaves {
+		if _, ok := errors.AsType[T](leaf); ok {
+			partialCount++
+		}
+	}
+	if partialCount == 0 {
+		return err
+	}
+	if partialCount == len(leaves) {
+		if len(leaves) == 1 {
+			return err
+		}
+		merged := newData()
+		innerErrs := make([]error, 0, len(leaves))
+		for _, leaf := range leaves {
+			if p, ok := errors.AsType[T](leaf); ok {
+				innerErrs = append(innerErrs, p.Unwrap())
+				appendData(merged, p.Data())
+			}
+		}
+		out := wrap(errors.Join(innerErrs...), merged)
+		if permanent {
+			return consumererror.NewPermanent(out)
+		}
+		return out
+	}
+	stripped := make([]error, 0, len(leaves))
+	for _, leaf := range leaves {
+		if p, ok := errors.AsType[T](leaf); ok {
+			if inner := p.Unwrap(); inner != nil {
+				stripped = append(stripped, inner)
+			}
+		} else {
+			stripped = append(stripped, leaf)
+		}
+	}
+	out := errors.Join(stripped...)
+	if permanent {
+		return consumererror.NewPermanent(out)
+	}
+	return out
+}
+
+func collectExportLeaves[T error](err error) []error {
+	if err == nil {
+		return nil
+	}
+	var leaves []error
+	var walk func(error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, sub := range joined.Unwrap() {
+				walk(sub)
+			}
+			return
+		}
+		if consumererror.IsPermanent(e) {
+			if inner := errors.Unwrap(e); inner != nil {
+				walk(inner)
+				return
+			}
+		}
+		if inner := errors.Unwrap(e); inner != nil {
+			if _, ok := errors.AsType[T](inner); ok {
+				walk(inner)
+				return
+			}
+		}
+		leaves = append(leaves, e)
+	}
+	walk(err)
+	return leaves
 }
 
 // normalizeExportResult drops permanent errors whenever a joined result (even

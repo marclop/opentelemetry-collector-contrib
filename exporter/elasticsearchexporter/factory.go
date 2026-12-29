@@ -245,7 +245,7 @@ func batchingEnabled(exp component.Component) bool {
 type logsExporter struct{ exporter.Logs }
 
 func (e logsExporter) ConsumeLogs(ctx context.Context, data plog.Logs) error {
-	return normalizeExportResult(e.Logs.ConsumeLogs(ctx, data))
+	return normalizeLogsExportResult(e.Logs.ConsumeLogs(ctx, data))
 }
 
 func (e logsExporter) ExporterHelperBatchingEnabled() bool { return batchingEnabled(e.Logs) }
@@ -253,7 +253,7 @@ func (e logsExporter) ExporterHelperBatchingEnabled() bool { return batchingEnab
 type metricsExporter struct{ exporter.Metrics }
 
 func (e metricsExporter) ConsumeMetrics(ctx context.Context, data pmetric.Metrics) error {
-	return normalizeExportResult(e.Metrics.ConsumeMetrics(ctx, data))
+	return normalizeMetricsExportResult(e.Metrics.ConsumeMetrics(ctx, data))
 }
 
 func (e metricsExporter) ExporterHelperBatchingEnabled() bool { return batchingEnabled(e.Metrics) }
@@ -261,7 +261,7 @@ func (e metricsExporter) ExporterHelperBatchingEnabled() bool { return batchingE
 type tracesExporter struct{ exporter.Traces }
 
 func (e tracesExporter) ConsumeTraces(ctx context.Context, data ptrace.Traces) error {
-	return normalizeExportResult(e.Traces.ConsumeTraces(ctx, data))
+	return normalizeTracesExportResult(e.Traces.ConsumeTraces(ctx, data))
 }
 
 func (e tracesExporter) ExporterHelperBatchingEnabled() bool { return batchingEnabled(e.Traces) }

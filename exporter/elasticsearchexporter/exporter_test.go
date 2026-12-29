@@ -865,7 +865,15 @@ func TestExporterLogs(t *testing.T) {
 			require.NoError(t, exp.Shutdown(context.Background())) //nolint:usetesting
 		})
 
-		mustSendLogRecords(t, exp, plog.NewLogRecord())
+		logs := plog.NewLogs()
+		logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		logs.MarkReadOnly()
+		err = exp.ConsumeLogs(t.Context(), logs)
+		require.Error(t, err)
+		assert.True(t, consumererror.IsPermanent(err), "%v", err)
+		var logsErr consumererror.Logs
+		require.ErrorAs(t, err, &logsErr)
+		assert.Equal(t, 1, logsErr.Data().LogRecordCount())
 		assert.Equal(t, int64(1), attempts.Load())
 	})
 
@@ -1228,13 +1236,13 @@ func TestExporterLogsWaitForResultMixedBulkFailures(t *testing.T) {
 
 func TestExporterLogsWaitForResultDocumentFailures(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		itemStatus   int
-		wantErr      bool
-		wantAttempts int32
+		name          string
+		itemStatus    int
+		wantPermanent bool
+		wantAttempts  int32
 	}{
-		{name: "exhausted retryable item is returned as retryable", itemStatus: http.StatusTooManyRequests, wantErr: true, wantAttempts: 3},
-		{name: "permanent item rejection is not returned", itemStatus: http.StatusBadRequest, wantAttempts: 1},
+		{name: "exhausted retryable item is returned as retryable", itemStatus: http.StatusTooManyRequests, wantPermanent: false, wantAttempts: 3},
+		{name: "permanent item rejection returns permanent partial error", itemStatus: http.StatusBadRequest, wantPermanent: true, wantAttempts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var attempts atomic.Int32
@@ -1273,12 +1281,12 @@ func TestExporterLogsWaitForResultDocumentFailures(t *testing.T) {
 				cfg.Retry.MaxInterval = time.Millisecond
 			})
 			err := exp.ConsumeLogs(t.Context(), logs)
-			if tc.wantErr {
-				require.Error(t, err)
-				assert.False(t, consumererror.IsPermanent(err), "%v", err)
-			} else {
-				require.NoError(t, err)
-			}
+			require.Error(t, err)
+			assert.Equal(t, tc.wantPermanent, consumererror.IsPermanent(err), "%v", err)
+			var logsErr consumererror.Logs
+			require.ErrorAs(t, err, &logsErr)
+			require.Equal(t, 1, logsErr.Data().LogRecordCount())
+			assert.Equal(t, "failing item", logsErr.Data().ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str())
 			assert.Equal(t, tc.wantAttempts, attempts.Load())
 		})
 	}
@@ -1374,8 +1382,12 @@ func TestExporterLogsWaitForResultFlushInAdd(t *testing.T) {
 				cfg.Retry.MaxInterval = time.Millisecond
 			})
 			err := exp.ConsumeLogs(t.Context(), logs)
-			require.EqualError(t, err, "failed to index documents with retryable status: 1")
+			require.EqualError(t, err, "failed to index document (status 429)")
 			assert.False(t, consumererror.IsPermanent(err))
+			var logsErr consumererror.Logs
+			require.ErrorAs(t, err, &logsErr)
+			require.Equal(t, 1, logsErr.Data().LogRecordCount())
+			assert.Equal(t, "throttled item", logsErr.Data().ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str())
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Equal(t, [][]string{
@@ -1431,8 +1443,11 @@ func TestExporterLogsSuppressConflictErrorsKeepsDocumentRetry(t *testing.T) {
 			logs := plog.NewLogs()
 			logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 			err = exp.ConsumeLogs(t.Context(), logs)
-			require.EqualError(t, err, "failed to index documents with retryable status: 1")
+			require.EqualError(t, err, "failed to index document (status 409, error.type=version_conflict_engine_exception)")
 			assert.False(t, consumererror.IsPermanent(err))
+			var logsErr consumererror.Logs
+			require.ErrorAs(t, err, &logsErr)
+			assert.Equal(t, 1, logsErr.Data().LogRecordCount())
 			assert.Equal(t, int32(2), attempts.Load(), "first request and one document retry")
 			assert.Equal(t, tc.wantLogs, observed.FilterMessage("failed to index document").Len())
 		})

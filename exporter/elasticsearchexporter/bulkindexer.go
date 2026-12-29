@@ -45,7 +45,7 @@ type bulkIndexer interface {
 
 type bulkIndexerSession interface {
 	// Add adds a document to the bulk indexing session.
-	Add(ctx context.Context, index, docID, pipeline string, document io.WriterTo, dynamicTemplates map[string]string, action string) error
+	Add(ctx context.Context, index, docID, pipeline string, document io.WriterTo, dynamicTemplates map[string]string, action string, tag int) error
 
 	// End must be called on the session object once it is no longer
 	// needed, in order to release any associated resources.
@@ -57,7 +57,95 @@ type bulkIndexerSession interface {
 	End()
 
 	// Flush flushes any documents added to the bulk indexing session.
-	Flush(context.Context) error
+	Flush(context.Context) bulkFailures
+}
+
+type bulkFailures struct {
+	retryableTags []int
+	permanentTags []int
+	retryableErrs []error
+	permanentErrs []error
+	fallbackFull  bool
+}
+
+func (f *bulkFailures) recordRetryable(err error, tags ...int) {
+	if err != nil {
+		f.retryableErrs = append(f.retryableErrs, err)
+	}
+	f.retryableTags = append(f.retryableTags, tags...)
+}
+
+func (f *bulkFailures) recordPermanent(err error, tags ...int) {
+	if err != nil {
+		f.permanentErrs = append(f.permanentErrs, err)
+	}
+	f.permanentTags = append(f.permanentTags, tags...)
+}
+
+func (f *bulkFailures) recordFallback(err error) {
+	f.fallbackFull = true
+	if err == nil {
+		return
+	}
+	if consumererror.IsPermanent(err) {
+		f.permanentErrs = append(f.permanentErrs, err)
+		return
+	}
+	f.retryableErrs = append(f.retryableErrs, err)
+}
+
+func (f *bulkFailures) merge(other bulkFailures) {
+	f.retryableTags = append(f.retryableTags, other.retryableTags...)
+	f.permanentTags = append(f.permanentTags, other.permanentTags...)
+	f.retryableErrs = append(f.retryableErrs, other.retryableErrs...)
+	f.permanentErrs = append(f.permanentErrs, other.permanentErrs...)
+	f.fallbackFull = f.fallbackFull || other.fallbackFull
+}
+
+func uniqueTags(tags []int) []int {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := slices.Clone(tags)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (f *bulkFailures) buildError(otherErrs []error, wrap func(err error, tags []int) error) error {
+	var extraRetryable []error
+	var extraPermanent []error
+	for _, err := range otherErrs {
+		if err == nil {
+			continue
+		}
+		err = normalizeExportResult(err)
+		if consumererror.IsPermanent(err) {
+			extraPermanent = append(extraPermanent, err)
+		} else {
+			extraRetryable = append(extraRetryable, err)
+		}
+	}
+
+	if f.fallbackFull || len(extraRetryable) > 0 || len(extraPermanent) > 0 || wrap == nil {
+		if len(f.retryableErrs) > 0 || len(extraRetryable) > 0 {
+			return errors.Join(slices.Concat(f.retryableErrs, extraRetryable)...)
+		}
+		if len(f.permanentErrs) > 0 {
+			return errors.Join(slices.Concat([]error{consumererror.NewPermanent(errors.Join(f.permanentErrs...))}, extraPermanent)...)
+		}
+		if len(extraPermanent) > 0 {
+			return errors.Join(extraPermanent...)
+		}
+		return nil
+	}
+
+	if len(f.retryableTags) > 0 {
+		return wrap(errors.Join(f.retryableErrs...), uniqueTags(f.retryableTags))
+	}
+	if len(f.permanentTags) > 0 {
+		return consumererror.NewPermanent(wrap(errors.Join(f.permanentErrs...), uniqueTags(f.permanentTags)))
+	}
+	return nil
 }
 
 const defaultMaxRetries = 2
@@ -103,17 +191,18 @@ func bulkIndexerConfig(client elastictransport.Interface, config *Config, requir
 		compressionLevel = int(config.ClientConfig.CompressionParams.Level)
 	}
 	return docappender.BulkIndexerConfig{
-		Client:                  client,
-		MaxDocumentRetries:      maxDocRetries,
-		Pipeline:                config.Pipeline,
-		RetryOnDocumentStatus:   config.Retry.RetryOnDocumentStatus,
-		RequireDataStream:       requireDataStream,
-		CompressionLevel:        compressionLevel,
-		PopulateFailedDocsInput: config.TelemetrySettings.LogFailedDocsInput,
-		PopulateIndexStats:      config.TelemetrySettings.IncludeDestinationIndex,
-		IncludeSourceOnError:    bulkIndexerIncludeSourceOnError(config.IncludeSourceOnError),
-		QueryParams:             getQueryParamsFromEndpoint(config, logger),
-		FilterPath:              config.BulkResponseFilterPath,
+		Client:                             client,
+		MaxDocumentRetries:                 maxDocRetries,
+		Pipeline:                           config.Pipeline,
+		RetryOnDocumentStatus:              config.Retry.RetryOnDocumentStatus,
+		RequireDataStream:                  requireDataStream,
+		CompressionLevel:                   compressionLevel,
+		PopulateFailedDocsInput:            config.TelemetrySettings.LogFailedDocsInput,
+		PopulateFailedDocsOnRequestFailure: true,
+		PopulateIndexStats:                 config.TelemetrySettings.IncludeDestinationIndex,
+		IncludeSourceOnError:               bulkIndexerIncludeSourceOnError(config.IncludeSourceOnError),
+		QueryParams:                        getQueryParamsFromEndpoint(config, logger),
+		FilterPath:                         config.BulkResponseFilterPath,
 	}
 }
 
@@ -220,10 +309,11 @@ type syncBulkIndexerSession struct {
 	s                *syncBulkIndexer
 	bi               *docappender.BulkIndexer
 	docsReceivedAttr metric.MeasurementOption
+	failures         bulkFailures
 }
 
 // Add adds an item to the sync bulk indexer session.
-func (s *syncBulkIndexerSession) Add(ctx context.Context, index, docID, pipeline string, document io.WriterTo, dynamicTemplates map[string]string, action string) error {
+func (s *syncBulkIndexerSession) Add(ctx context.Context, index, docID, pipeline string, document io.WriterTo, dynamicTemplates map[string]string, action string, tag int) error {
 	doc := docappender.BulkIndexerItem{
 		Index:             index,
 		Body:              document,
@@ -232,9 +322,12 @@ func (s *syncBulkIndexerSession) Add(ctx context.Context, index, docID, pipeline
 		Action:            action,
 		Pipeline:          pipeline,
 		RequireDataStream: s.s.requireDataStream,
+		Tag:               tag,
 	}
 	err := s.bi.Add(doc)
 	if err != nil {
+		s.failures.recordFallback(err)
+		s.bi.ResetBuf()
 		return err
 	}
 	s.s.telemetryBuilder.ElasticsearchDocsReceived.Add(ctx, 1, s.docsReceivedAttr)
@@ -242,7 +335,8 @@ func (s *syncBulkIndexerSession) Add(ctx context.Context, index, docID, pipeline
 	// indexers operate on ndjson. Force a flush if the ndjson size is too large.
 	// when the uncompressed length exceeds the configured max flush size.
 	if s.s.maxFlushBytes > 0 && int64(s.bi.UncompressedLen()) >= s.s.maxFlushBytes {
-		return s.Flush(ctx)
+		s.flush(ctx)
+		return ctx.Err()
 	}
 	return nil
 }
@@ -253,11 +347,15 @@ func (*syncBulkIndexerSession) End() {
 }
 
 // Flush flushes documents added to the bulk indexer session.
-func (s *syncBulkIndexerSession) Flush(ctx context.Context) error {
-	var retryableDocs int
+func (s *syncBulkIndexerSession) Flush(ctx context.Context) bulkFailures {
+	s.flush(ctx)
+	return s.failures
+}
+
+func (s *syncBulkIndexerSession) flush(ctx context.Context) {
 	var retryBackoff func(int) time.Duration
 	for attempts := 0; ; attempts++ {
-		failedDocs, err := flushBulkIndexer(
+		if !flushBulkIndexer(
 			ctx,
 			s.bi,
 			s.s.retryConfig,
@@ -268,17 +366,15 @@ func (s *syncBulkIndexerSession) Flush(ctx context.Context) error {
 			s.s.getErrorHintFunc,
 			s.s.suppressConflictErrors,
 			s.s.config.PopulateIndexStats,
-		)
-		retryableDocs += failedDocs
-		if err != nil || s.bi.Items() == 0 {
-			if retryableDocs > 0 && (err == nil || consumererror.IsPermanent(err)) {
-				if err != nil {
-					// Format as text so the permanent error is not wrapped and the result stays retryable.
-					return fmt.Errorf("failed to index documents with retryable status: %d (%s)", retryableDocs, err.Error())
-				}
-				return fmt.Errorf("failed to index documents with retryable status: %d", retryableDocs)
+			&s.failures,
+		) {
+			if s.failures.fallbackFull {
+				s.bi.ResetBuf()
 			}
-			return err
+			return
+		}
+		if s.bi.Items() == 0 {
+			return
 		}
 		if retryBackoff == nil {
 			retryBackoff = createElasticsearchBackoffFunc(&s.s.retryConfig)
@@ -286,7 +382,9 @@ func (s *syncBulkIndexerSession) Flush(ctx context.Context) error {
 				// BUG: This should never happen in practice.
 				// When retry is disabled / document level retry limit is reached,
 				// documents should go into FailedDocs instead of indexer buffer.
-				return errors.New("bulk indexer contains documents pending retry but retry is disabled")
+				s.failures.recordFallback(errors.New("bulk indexer contains documents pending retry but retry is disabled"))
+				s.bi.ResetBuf()
+				return
 			}
 		}
 		backoff := retryBackoff(attempts + 1) // TODO: use exporterhelper retry_sender
@@ -294,14 +392,16 @@ func (s *syncBulkIndexerSession) Flush(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			s.failures.recordFallback(ctx.Err())
+			s.bi.ResetBuf()
+			return
 		case <-timer.C:
 		}
 	}
 }
 
-// flushBulkIndexer returns the number of failed documents that still have a
-// retryable status, because docappender reached its document retry limit.
+// flushBulkIndexer flushes the buffered documents and records failures.
+// It returns true if the per-document retry loop should continue, or false to stop.
 func flushBulkIndexer(
 	ctx context.Context,
 	bi *docappender.BulkIndexer,
@@ -313,10 +413,11 @@ func flushBulkIndexer(
 	getErrorHintFunc func(index, errorType string) string,
 	suppressConflictErrors bool,
 	includeDestinationIndex bool,
-) (retryableDocs int, requestErr error) {
+	failures *bulkFailures,
+) bool {
 	itemsCount := bi.Items()
 	if itemsCount == 0 {
-		return 0, nil
+		return false
 	}
 
 	// Create context with attempt counter to track http requests
@@ -383,18 +484,38 @@ func flushBulkIndexer(
 			tb.ElasticsearchBulkRequestsCount.Add(ctx, int64(1), attrSet)
 			tb.ElasticsearchBulkRequestsLatency.Record(ctx, latency, attrSet)
 		}
-	} else {
-		// Record a successful completed bulk request
-		successAttrSet := metric.WithAttributeSet(attribute.NewSet(
-			append(defaultMetaAttrs,
-				withOutcome("success"),
-				conventions.HTTPResponseStatusCode(http.StatusOK),
-			)...,
-		))
 
-		tb.ElasticsearchBulkRequestsCount.Add(ctx, int64(1), successAttrSet)
-		tb.ElasticsearchBulkRequestsLatency.Record(ctx, latency, successAttrSet)
+		permanentRequestErr := errors.As(err, &bulkFailedErr) && !retryableStatusCode(bulkFailedErr.StatusCode(), retryConfig.RetryOnStatus)
+		if len(stat.FailedDocs) != itemsCount || bi.Items() > 0 {
+			if permanentRequestErr {
+				failures.recordFallback(consumererror.NewPermanent(err))
+			} else {
+				failures.recordFallback(err)
+			}
+			return false
+		}
+		tags := make([]int, len(stat.FailedDocs))
+		for i, resp := range stat.FailedDocs {
+			tags[i] = resp.Tag
+		}
+		if permanentRequestErr {
+			failures.recordPermanent(err, tags...)
+		} else {
+			failures.recordRetryable(err, tags...)
+		}
+		return false
 	}
+
+	// Record a successful completed bulk request
+	successAttrSet := metric.WithAttributeSet(attribute.NewSet(
+		append(defaultMetaAttrs,
+			withOutcome("success"),
+			conventions.HTTPResponseStatusCode(http.StatusOK),
+		)...,
+	))
+
+	tb.ElasticsearchBulkRequestsCount.Add(ctx, int64(1), successAttrSet)
+	tb.ElasticsearchBulkRequestsLatency.Record(ctx, latency, successAttrSet)
 
 	addDocsProcessed := func(count int64, index string, attrs ...attribute.KeyValue) {
 		if count == 0 {
@@ -408,12 +529,11 @@ func flushBulkIndexer(
 		}
 		tb.ElasticsearchDocsProcessed.Add(ctx, count, metric.WithAttributeSet(attribute.NewSet(kvs...)))
 	}
-	for _, resp := range stat.FailedDocs {
-		// docappender only leaves a retryable status here after its retry limit.
-		if retryableStatusCode(resp.Status, retryConfig.RetryOnDocumentStatus) {
-			retryableDocs++
-		}
 
+	var retryableTags []int
+	var permanentTags []int
+	var firstRetryableDoc, firstPermanentDoc docappender.BulkIndexerResponseItem
+	for _, resp := range stat.FailedDocs {
 		// Collect telemetry
 		addDocsProcessed(1, resp.Index,
 			withOutcome(statusToOutcome(resp.Status)),
@@ -421,15 +541,29 @@ func flushBulkIndexer(
 			attribute.String("error.type", resp.Error.Type),
 		)
 
-		if resp.Error.Type == "version_conflict_engine_exception" {
-			if suppressConflictErrors ||
+		suppressedConflict := resp.Error.Type == "version_conflict_engine_exception" &&
+			(suppressConflictErrors ||
 				strings.HasPrefix(resp.Index, ".profiling-stackframes-") ||
 				strings.HasPrefix(resp.Index, ".profiling-stacktraces-") ||
-				strings.HasPrefix(resp.Index, ".ds-profiling-") {
-				// Rejection of duplicates are either expected (Profiling indices)
-				// or globally suppressed by the user. Do not log them.
-				continue
+				strings.HasPrefix(resp.Index, ".ds-profiling-"))
+
+		// docappender only leaves a retryable status here after its retry limit.
+		if retryableStatusCode(resp.Status, retryConfig.RetryOnDocumentStatus) {
+			if len(retryableTags) == 0 {
+				firstRetryableDoc = resp
 			}
+			retryableTags = append(retryableTags, resp.Tag)
+		} else if !suppressedConflict {
+			if len(permanentTags) == 0 {
+				firstPermanentDoc = resp
+			}
+			permanentTags = append(permanentTags, resp.Tag)
+		}
+
+		if suppressedConflict {
+			// Rejection of duplicates are either expected (Profiling indices)
+			// or globally suppressed by the user. Do not log them.
+			continue
 		}
 
 		// Log failed docs
@@ -453,6 +587,13 @@ func flushBulkIndexer(
 		}
 		failedDocsInputLogger.Debug("failed to index document; input may contain sensitive data", docFields...)
 	}
+	if len(retryableTags) > 0 {
+		failures.recordRetryable(documentFailureError(firstRetryableDoc, len(retryableTags)), retryableTags...)
+	}
+	if len(permanentTags) > 0 {
+		failures.recordPermanent(documentFailureError(firstPermanentDoc, len(permanentTags)), permanentTags...)
+	}
+
 	addIndexedAndFailureStoreDocs := func(index string, indexed int64, failureStore docappender.FailureStoreDocsStat) {
 		addDocsProcessed(indexed, index,
 			withOutcome("success"),
@@ -486,11 +627,21 @@ func flushBulkIndexer(
 			metric.WithAttributeSet(defaultAttrsSet),
 		)
 	}
-	var bulkFailedErr docappender.ErrorFlushFailed
-	if errors.As(err, &bulkFailedErr) && !retryableStatusCode(bulkFailedErr.StatusCode(), retryConfig.RetryOnStatus) {
-		return retryableDocs, consumererror.NewPermanent(err)
+	return true
+}
+
+func documentFailureError(doc docappender.BulkIndexerResponseItem, count int) error {
+	var b strings.Builder
+	if count == 1 {
+		fmt.Fprintf(&b, "failed to index document (status %d", doc.Status)
+	} else {
+		fmt.Fprintf(&b, "failed to index %d documents (first status %d", count, doc.Status)
 	}
-	return retryableDocs, err
+	if doc.Error.Type != "" {
+		fmt.Fprintf(&b, ", error.type=%s", doc.Error.Type)
+	}
+	b.WriteByte(')')
+	return errors.New(b.String())
 }
 
 func retryableStatusCode(statusCode int, retryOnStatus []int) bool {
@@ -680,14 +831,16 @@ type errBulkIndexerSession struct {
 	err error
 }
 
-func (s errBulkIndexerSession) Add(context.Context, string, string, string, io.WriterTo, map[string]string, string) error {
+func (s errBulkIndexerSession) Add(context.Context, string, string, string, io.WriterTo, map[string]string, string, int) error {
 	return fmt.Errorf("creating bulk indexer session failed, cannot add item: %w", s.err)
 }
 
 func (errBulkIndexerSession) End() {}
 
-func (s errBulkIndexerSession) Flush(context.Context) error {
-	return fmt.Errorf("creating bulk indexer session failed, cannot flush: %w", s.err)
+func (s errBulkIndexerSession) Flush(context.Context) bulkFailures {
+	var failures bulkFailures
+	failures.recordFallback(fmt.Errorf("creating bulk indexer session failed, cannot flush: %w", s.err))
+	return failures
 }
 
 // backingIndexRE matches the name of Elasticsearch backing and failure store

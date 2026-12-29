@@ -527,6 +527,55 @@ func TestConfig_Validate(t *testing.T) {
 	}
 }
 
+func TestValidateBulkResponseFilterPath(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ name, filterPath, wantErr string }{
+		{"empty uses default", "", ""},
+		{"whitespace and commas only", " , , ", ""},
+		{"default filter path", "items.*._index,items.*.status,items.*.failure_store,items.*.error.type,items.*.error.reason", ""},
+		{"items wildcard status", "items.*.status", ""},
+		{"explicit actions status", "items.create.status,items.index.status,items.update.status,items.delete.status", ""},
+		{"items prefix includes status", "items", ""},
+		{"items action wildcard prefix includes status", "items.*", ""},
+		{"double star covers all", "**", ""},
+		{"items double star covers all", "items.**", ""},
+		{"items wildcard double star covers status", "items.*.**", ""},
+		{"double star zero segments between items.* and status is rejected", "items.*.**.status", "must include items.create.status"},
+		{"trailing double star after status is rejected", "items.*.status.**", "must include items.create.status"},
+		{"double star zero segments between items and create is rejected", "items.**.create.status", "must include items.create.status"},
+		{"leading double star before items is rejected", "**.items.*.status", "must include items.create.status"},
+		{"double star suffix covers status", "**.status", ""},
+		{"segment wildcard matches status", "items.*.st*", ""},
+		{"exclusion only not touching status", "-items.*.error", ""},
+		{"inclusion with unrelated exclusion", "items.*, -items.*.error", ""},
+		{"exclude items.*.status", "-items.*.status", "must not exclude items.create.status"},
+		{"exclude items prefix", "-items", "must not exclude items.create.status"},
+		{"exclude items.* prefix", "-items.*", "must not exclude items.create.status"},
+		{"exclude double star", "-**", "must not exclude items.create.status"},
+		{"exclude single action status", "items.*.status,-items.delete.status", "must not exclude items.delete.status"},
+		{"exclude single action prefix", "items.*, -items.update", "must not exclude items.update.status"},
+		{"missing status entirely", "took,errors", "must include items.create.status"},
+		{"error only without status", "items.*.error", "must include items.create.status"},
+		{"missing delete action", "items.create.status,items.index.status,items.update.status", "must include items.delete.status"},
+		{"deeper subpath than status does not match", "items.*.status.sub", "must include items.create.status"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := withDefaultConfig(func(c *Config) {
+				c.Endpoints = []string{"http://localhost:9200"}
+				c.BulkResponseFilterPath = tt.filterPath
+			})
+			err := confmap.Validate(cfg)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestConfig_Validate_Environment(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
 		t.Setenv("ELASTICSEARCH_URL", "http://test:9200")

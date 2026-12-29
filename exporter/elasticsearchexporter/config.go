@@ -358,6 +358,10 @@ func (cfg *Config) Validate() error {
 		return errors.New("retry::max_retries should be non-negative")
 	}
 
+	if err := validateBulkResponseFilterPath(cfg.BulkResponseFilterPath); err != nil {
+		return err
+	}
+
 	uniq := map[string]struct{}{}
 	for i, k := range cfg.MetadataKeys {
 		kl := strings.ToLower(k)
@@ -370,6 +374,112 @@ func (cfg *Config) Validate() error {
 	}
 
 	return nil
+}
+
+func validateBulkResponseFilterPath(filterPath string) error {
+	if filterPath == "" {
+		return nil
+	}
+	actions := [4]string{"create", "index", "update", "delete"}
+	var inclusions []string
+	for rawTok := range strings.SplitSeq(filterPath, ",") {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			continue
+		}
+		if pattern, isExclude := strings.CutPrefix(tok, "-"); isExclude {
+			pattern = strings.TrimSpace(pattern)
+			for _, action := range actions {
+				if matchFilterPatternOrPrefix(pattern, []string{"items", action, "status"}) {
+					return fmt.Errorf("bulk_response_filter_path %q must not exclude items.%s.status", filterPath, action)
+				}
+			}
+			continue
+		}
+		inclusions = append(inclusions, tok)
+	}
+	if len(inclusions) == 0 {
+		return nil
+	}
+	for _, action := range actions {
+		target := []string{"items", action, "status"}
+		var matched bool
+		for _, inc := range inclusions {
+			if matchFilterPatternOrPrefix(inc, target) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("bulk_response_filter_path %q must include items.%s.status", filterPath, action)
+		}
+	}
+	return nil
+}
+
+func filterPathMatchesTarget(patSegs, targetSegs []string) bool {
+	dp := make([]bool, len(targetSegs)+1)
+	dp[0] = true
+	for _, seg := range patSegs {
+		if seg == "**" {
+			for j := len(dp) - 1; j >= 1; j-- {
+				var matched bool
+				for k := range j {
+					if dp[k] {
+						matched = true
+						break
+					}
+				}
+				dp[j] = matched
+			}
+			dp[0] = false
+			continue
+		}
+		for j := len(targetSegs); j >= 1; j-- {
+			dp[j] = dp[j-1] && matchSegment(seg, targetSegs[j-1])
+		}
+		dp[0] = false
+	}
+	return dp[len(targetSegs)]
+}
+
+func matchFilterPatternOrPrefix(pattern string, pathSegs []string) bool {
+	if pattern == "" {
+		return false
+	}
+	patSegs := strings.Split(pattern, ".")
+	for prefixLen := 1; prefixLen <= len(pathSegs); prefixLen++ {
+		if filterPathMatchesTarget(patSegs, pathSegs[:prefixLen]) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSegment(pat, val string) bool {
+	pi, vi := 0, 0
+	starIdx, matchIdx := -1, 0
+	for vi < len(val) {
+		switch {
+		case pi < len(pat) && pat[pi] == val[vi]:
+			pi++
+			vi++
+		case pi < len(pat) && pat[pi] == '*':
+			starIdx = pi
+			matchIdx = vi
+			pi++
+		case starIdx != -1:
+			pi = starIdx + 1
+			matchIdx++
+			vi = matchIdx
+		default:
+			return false
+		}
+	}
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
+	}
+	return pi == len(pat)
 }
 
 // allowedMappingModes returns a map from canonical mapping mode names to MappingModes.

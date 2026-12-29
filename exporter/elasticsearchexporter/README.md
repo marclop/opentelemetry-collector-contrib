@@ -668,6 +668,9 @@ If you want to change the `filter_path` you may do so by setting `bulk_response_
 
 
 > [!NOTE]
+> `bulk_response_filter_path` must include `items.*.status` (every bulk action `create`, `index`, `update`, and `delete` must match `items.<action>.status` and must not be excluded). The exporter uses each item's positional status to retry failed documents and build typed partial errors, and rejects configurations that omit or exclude it during startup validation.
+
+> [!NOTE]
 > If `items.*._index.items` is not in the BulkResponseFilterPath than for any failed documents, the exporter will not be able to log the index to which the document was being written to.
 
 > [!NOTE]

@@ -121,9 +121,16 @@ func TestSyncBulkIndexer(t *testing.T) {
 			info := client.Info{Metadata: client.NewMetadata(map[string][]string{"x-test": {"test"}})}
 			ctx := client.NewContext(t.Context(), info)
 			session := bi.StartSession(ctx)
-			assert.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate))
+			assert.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate, 0))
 			assert.Equal(t, int64(0), reqCnt.Load()) // requests will not flush unless flush is called explicitly
-			assert.NoError(t, session.Flush(ctx))
+			failures := session.Flush(ctx)
+			err = failures.buildError(nil, nil)
+			if tt.wantMessage != "" {
+				require.Error(t, err)
+				assert.True(t, consumererror.IsPermanent(err))
+			} else {
+				assert.NoError(t, err)
+			}
 			assert.Equal(t, int64(1), reqCnt.Load())
 			session.End()
 			assert.NoError(t, bi.Close(ctx))
@@ -278,11 +285,12 @@ func TestSyncBulkIndexerRequestRetriesMetric(t *testing.T) {
 
 			// Add multiple documents to test batch retry count
 			for i := 0; i < tt.docsCount; i++ {
-				assert.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate))
+				assert.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate, i))
 			}
 
 			assert.Equal(t, int64(0), reqCnt.Load()) // requests will not flush unless flush is called explicitly
-			assert.NoError(t, session.Flush(ctx))    // After retries, flush should succeed
+			failures := session.Flush(ctx)
+			assert.NoError(t, failures.buildError(nil, nil)) // After retries, flush should succeed
 			assert.Equal(t, expectedRequestCount, reqCnt.Load())
 			session.End()
 			assert.NoError(t, bi.Close(ctx))
@@ -352,9 +360,10 @@ func TestSyncBulkIndexerFlushErrorPermanence(t *testing.T) {
 			bi := newSyncBulkIndexer(esClient, &cfg, false, tb, zap.NewNop(), nil)
 
 			session := bi.StartSession(t.Context())
-			require.NoError(t, session.Add(t.Context(), "foo", "", "", strings.NewReader(`{"foo":"bar"}`), nil, docappender.ActionCreate))
+			require.NoError(t, session.Add(t.Context(), "foo", "", "", strings.NewReader(`{"foo":"bar"}`), nil, docappender.ActionCreate, 0))
 
-			err = session.Flush(t.Context())
+			failures := session.Flush(t.Context())
+			err = failures.buildError(nil, nil)
 			require.Error(t, err)
 			assert.Equal(t, tt.wantPermanent, consumererror.IsPermanent(err))
 
@@ -408,11 +417,14 @@ func TestBulkIndexerLogsStatusCode(t *testing.T) {
 	ctx := t.Context()
 	session := bi.StartSession(ctx)
 	// Add initial document to ensure we have at least one document to process.
-	require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate))
-	for range statuses {
-		require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate))
+	require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate, 0))
+	for i := range statuses {
+		require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate, i+1))
 	}
-	require.NoError(t, session.Flush(ctx))
+	failures := session.Flush(ctx)
+	err = failures.buildError(nil, nil)
+	require.Error(t, err)
+	assert.True(t, consumererror.IsPermanent(err))
 	session.End()
 	assert.NoError(t, bi.Close(ctx))
 
@@ -473,10 +485,13 @@ func TestBulkIndexerFailedDocLogFieldsDoNotAccumulate(t *testing.T) {
 
 	ctx := t.Context()
 	session := bi.StartSession(ctx)
-	for _, b := range bodies {
-		require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(b), nil, docappender.ActionCreate))
+	for i, b := range bodies {
+		require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(b), nil, docappender.ActionCreate, i))
 	}
-	require.NoError(t, session.Flush(ctx))
+	failures := session.Flush(ctx)
+	err = failures.buildError(nil, nil)
+	require.Error(t, err)
+	assert.True(t, consumererror.IsPermanent(err))
 	session.End()
 	assert.NoError(t, bi.Close(ctx))
 
@@ -609,8 +624,9 @@ func TestBulkResponseFilterPath(t *testing.T) {
 			syncBI := newSyncBulkIndexer(esClient, cfg, false, tb, zaptest.NewLogger(t), nil)
 			ctx := t.Context()
 			session := syncBI.StartSession(ctx)
-			require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate))
-			require.NoError(t, session.Flush(ctx))
+			require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate, 0))
+			failures := session.Flush(ctx)
+			require.NoError(t, failures.buildError(nil, nil))
 			session.End()
 			require.NoError(t, syncBI.Close(ctx))
 
@@ -805,9 +821,16 @@ func TestSyncBulkIndexer_SuppressConflictErrors(t *testing.T) {
 
 			ctx := t.Context()
 			session := bi.StartSession(ctx)
-			require.NoError(t, session.Add(ctx, tt.index, "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate))
+			require.NoError(t, session.Add(ctx, tt.index, "", "", strings.NewReader(`{"foo": "bar"}`), nil, docappender.ActionCreate, 0))
 
-			require.NoError(t, session.Flush(ctx))
+			failures := session.Flush(ctx)
+			err = failures.buildError(nil, nil)
+			if tt.wantLogs > 0 {
+				require.Error(t, err)
+				assert.True(t, consumererror.IsPermanent(err))
+			} else {
+				require.NoError(t, err)
+			}
 			session.End()
 			require.NoError(t, bi.Close(ctx))
 
@@ -882,10 +905,13 @@ func TestSyncBulkIndexerDestinationIndex(t *testing.T) {
 				Metadata: client.NewMetadata(map[string][]string{"x-test": {"test"}}),
 			})
 			session := bi.StartSession(ctx)
-			for range 5 {
-				require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{}`), nil, docappender.ActionCreate))
+			for i := range 5 {
+				require.NoError(t, session.Add(ctx, "foo", "", "", strings.NewReader(`{}`), nil, docappender.ActionCreate, i))
 			}
-			require.NoError(t, session.Flush(ctx))
+			failures := session.Flush(ctx)
+			err = failures.buildError(nil, nil)
+			require.Error(t, err)
+			assert.True(t, consumererror.IsPermanent(err))
 
 			success := func(count int64, index string) metricdata.DataPoint[int64] {
 				attrs := []attribute.KeyValue{
