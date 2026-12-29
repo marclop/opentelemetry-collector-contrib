@@ -42,6 +42,10 @@ type Config struct {
 	// topic partitions.
 	PartitionProcessing PartitionProcessing `mapstructure:"partition_processing"`
 
+	// OffsetObserver is the ID of an extension notified after offsets are
+	// committed and when partitions are released. See OffsetObserver.
+	OffsetObserver *component.ID `mapstructure:"offset_observer"`
+
 	// HeaderExtraction controls extraction of headers from Kafka records.
 	HeaderExtraction HeaderExtraction `mapstructure:"header_extraction"`
 

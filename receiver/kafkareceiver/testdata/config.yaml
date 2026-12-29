@@ -50,6 +50,9 @@ kafka/rebalance_strategies:
     - cooperative-sticky
     - my_balancer
 
+kafka/offset_observer:
+  offset_observer: offset_observer/meter
+
 kafka/message_marking:
   message_marking:
     after: true

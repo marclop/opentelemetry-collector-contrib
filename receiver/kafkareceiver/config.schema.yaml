@@ -143,6 +143,12 @@ properties:
   metrics:
     description: Metrics holds configuration about how metrics should be consumed.
     $ref: topic_encoding_config
+  offset_observer:
+    description: OffsetObserver is the ID of an extension notified after offsets are
+      committed and when partitions are released. See OffsetObserver.
+    x-pointer: true
+    type: string
+    x-customType: go.opentelemetry.io/collector/component.ID
   partition_processing:
     description: PartitionProcessing controls optional independent processing of assigned
       topic partitions.

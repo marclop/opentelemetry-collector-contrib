@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
@@ -83,6 +84,15 @@ func TestLoadConfig(t *testing.T) {
 					configkafka.CooperativeStickyBalanceStrategy,
 					"my_balancer",
 				}
+				return cfg
+			}(),
+		},
+		{
+			name: "kafka/offset_observer",
+			expected: func() *Config {
+				cfg := NewFactory().CreateDefaultConfig().(*Config)
+				id := component.MustNewIDWithName("offset_observer", "meter")
+				cfg.OffsetObserver = &id
 				return cfg
 			}(),
 		},

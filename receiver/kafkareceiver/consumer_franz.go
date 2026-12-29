@@ -55,6 +55,7 @@ type franzConsumer struct {
 	telemetryBuilder *metadata.TelemetryBuilder
 	newConsumeFn     newConsumeMessageFunc
 	consumeMessage   consumeMessageFunc
+	offsetObserver   OffsetObserver // nil unless offset_observer is set
 
 	mu             sync.RWMutex
 	startAttempted bool          // set on first Start() call; prevents retry after failure
@@ -250,6 +251,18 @@ func (c *franzConsumer) Start(ctx context.Context, host component.Host) error {
 	}
 	c.obsrecv = obsrecv
 
+	observer, err := loadOffsetObserver(host, c.config.OffsetObserver)
+	if err != nil {
+		return err
+	}
+	c.offsetObserver = observer
+
+	cm, err := c.newConsumeFn(host, c.obsrecv, c.telemetryBuilder)
+	if err != nil {
+		return err
+	}
+	c.consumeMessage = cm
+
 	var hooks kgo.Hook = c
 	if c.config.Telemetry.Metrics.KafkaReceiverRecordsDelay.Enabled {
 		hooks = franzConsumerWithOptionalHooks{c}
@@ -265,6 +278,9 @@ func (c *franzConsumer) Start(ctx context.Context, host component.Host) error {
 			c.lost(ctx, c.client, m, true)
 		}),
 		kgo.WithHooks(hooks),
+	}
+	if c.offsetObserver != nil {
+		opts = append(opts, kgo.AutoCommitCallback(c.autoCommitCallback))
 	}
 	if c.config.PartitionProcessing.Independent {
 		// Independent workers and mailboxes are per assignment. Block rebalance
@@ -295,12 +311,6 @@ func (c *franzConsumer) Start(ctx context.Context, host component.Host) error {
 		return err
 	}
 	c.client = client
-
-	cm, err := c.newConsumeFn(host, c.obsrecv, c.telemetryBuilder)
-	if err != nil {
-		return err
-	}
-	c.consumeMessage = cm
 
 	// Signal that Start was successful only after all setup is complete.
 	close(c.started)
@@ -421,7 +431,10 @@ func (c *franzConsumer) consume(ctx context.Context, size int) bool {
 	// Wait for all records to be processed and commit if autocommit=false.
 	wg.Wait()
 	if !c.config.ConsumerConfig.AutoCommit.Enable {
-		if err := c.client.CommitMarkedOffsets(ctx); err != nil {
+		c.opsMu.Lock()
+		err := c.commitMarked(ctx, nil)
+		c.unlockOpsAndWakePoll()
+		if err != nil {
 			c.settings.Logger.Error("failed to commit offsets", zap.Error(err))
 			// Surface as recoverable error.
 			c.reportRecoverable(err)
@@ -744,6 +757,7 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 			// assignment if one appeared while the callback was waiting.
 			c.deleteStoppingAssignments(stopping)
 		}
+		c.releasePartitions(stopping, true)
 		return
 	}
 
@@ -758,10 +772,11 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 	// Commit synchronously here (rather than relying on autocommit) so progress
 	// is persisted before the partition is reassigned to another consumer,
 	// avoiding duplicate processing by the next owner.
-	if err := c.client.CommitMarkedOffsets(ctx); err != nil {
+	if err := c.commitMarked(ctx, stopping); err != nil {
 		c.settings.Logger.Error("failed to commit offsets", zap.Error(err))
 		c.reportRecoverable(err)
 	}
+	c.releasePartitions(stopping, false)
 }
 
 // waitForPartitionConsumers waits outside the assignment lock so assignment

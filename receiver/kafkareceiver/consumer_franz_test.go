@@ -2227,9 +2227,8 @@ func TestStartFailureShutdownDoesNotBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ctx.Err(), "Shutdown should not timeout")
 
-	// Case 2: client created successfully but newConsumeFn fails.
-	// triggerShutdown closes the leaked client on the not-started path.
-	t.Run("newConsumeFn failure closes client", func(t *testing.T) {
+	// Case 2: newConsumeFn fails before opening a Kafka client.
+	t.Run("newConsumeFn failure does not open client", func(t *testing.T) {
 		failConsumeFn := func(_ component.Host, _ *receiverhelper.ObsReport, _ *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
 			return nil, errors.New("newConsumeFn failed")
 		}
@@ -2242,14 +2241,13 @@ func TestStartFailureShutdownDoesNotBlock(t *testing.T) {
 
 		err2 = consumer2.Start(t.Context(), componenttest.NewNopHost())
 		require.ErrorContains(t, err2, "newConsumeFn failed")
+		require.Nil(t, consumer2.client)
 
 		ctx2, cancel2 := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel2()
 		err2 = consumer2.Shutdown(ctx2)
 		require.NoError(t, err2)
 		require.NoError(t, ctx2.Err(), "Shutdown should not timeout")
-		// Verify triggerShutdown closed the client on the not-started path.
-		require.Error(t, consumer2.client.Ping(ctx2))
 	})
 }
 

@@ -119,6 +119,7 @@ The following settings can be optionally configured:
   - `on_permanent_error`: (default = value of `on_error`) If true, mark messages with only permanent failures. These messages skip `error_backoff`. If the message stays unmarked, the partition stays paused until a rebalance.
 
   When `after` is true and a message has both kinds of failure, the receiver applies `error_backoff` if enabled and marks the message only if both settings allow it.
+- `offset_observer` (default = none): ID of an extension that is told which offsets Kafka has committed and which partitions the receiver gave up. See [Offset observer](#offset-observer).
 - `partition_processing`:
   - `independent` (default = false): Process each assigned topic partition sequentially in its own worker so a blocked partition does not block polling healthy partitions. Requires `autocommit.enable` to be true.
   - `max_prefetch`:
@@ -143,6 +144,26 @@ The following settings can be optionally configured:
   - `metrics`
     - `kafka_receiver_records_delay`:
       - `enabled` (default = false) Whether the metric kafka_receiver_records_delay will be reported or not.
+
+### Offset observer
+
+An extension named by `offset_observer` is called after the broker accepts an offset commit and when the receiver stops owning partitions. It lets another component act only on data whose offset is committed, for example to meter or account for records across replays. The receiver looks the extension up at start and fails to start if it is missing or lacks these methods. The extension does not need to import the receiver.
+
+```go
+// Called once per partition after the broker accepted a commit for it.
+// nextOffset is the offset of the next record to read, so records below it are committed.
+OnCommitted(topic string, partition int32, nextOffset int64)
+
+// Called after the final commit attempt of a revoke (lost is false), or after a
+// loss (lost is true, nothing was committed).
+OnPartitionsReleased(topic string, partitions []int32, lost bool)
+```
+
+Calls run inside Kafka client callbacks (from the autocommit loop, consume loop, or rebalance callbacks), so methods may be called concurrently from different goroutines (for example, autocommit alongside rebalance or consume). Implementations must be concurrency-safe, return quickly without blocking, and must not call back into the Kafka client.
+
+Callbacks identify only `(topic, partition)` without a consumer group or receiver ID, so receivers consuming the same topic in different consumer groups should use separate observer extension instances. `OnCommitted` may repeat an offset (for example on revoke or for an initial committed offset) and must be handled idempotently. Commits that fail are not reported.
+
+A revoke, including the one on shutdown, releases partitions after their final commit attempt, even if that commit failed. In legacy mode, fatal loss returns without waiting for in-flight batches (and legacy marking does not check ownership); with `partition_processing.independent`, fatal loss waits for workers to exit (or `session_timeout`), during which autocommits may still succeed. In rare races, such as a fatal loss or a commit already in flight during a revoke, an `OnCommitted` call can still arrive after `OnPartitionsReleased`, and an observer that dropped its state should ignore it.
 
 ### Supported encodings
 
